@@ -3,7 +3,7 @@
 set -euo pipefail
 
 repository=https://github.com/shirzady1934/poludp
-version=v0.2.0
+version=v0.2.1
 default_prefix="$HOME/.local/share/poludp"
 prefix=$default_prefix
 assets=
@@ -55,7 +55,7 @@ case $(uname -m) in
     aarch64|arm64) arch=arm64 ;;
     *) die 'Supported architectures: x86-64 and ARM64' ;;
 esac
-[[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'Use a release tag such as v0.2.0'
+[[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'Use a release tag such as v0.2.1'
 for tool in tar sha256sum realpath install awk sed; do
     command -v "$tool" >/dev/null || die "Install $tool and run this again"
 done
@@ -91,10 +91,18 @@ valid_port() {
 
 if [[ $role == server ]]; then
     command -v openssl >/dev/null || die 'Install OpenSSL 3 before setting up the server'
-    ask 'Server DNS name (for example relay.example.net): '
+    ask 'Server public IP address or domain (no port): '
     host=$answer
-    [[ $host =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && $host != *..* ]] ||
-        die 'Provide a DNS name using letters, digits, hyphens and dots'
+    if [[ $host == *:* ]]; then
+        [[ $host =~ ^[0-9A-Fa-f:.]+$ ]] || die 'Enter a bare IPv6 address without brackets'
+        endpoint="[$host]"
+        listen_host='[::]'
+    else
+        [[ $host =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && $host != *..* ]] ||
+            die 'Enter a public IPv4 address or domain name'
+        endpoint=$host
+        listen_host=0.0.0.0
+    fi
     ask 'Server UDP port [8444]: '
     port=${answer:-8444}
     valid_port "$port" || die 'Provide a UDP port from 1024 through 65535'
@@ -150,8 +158,9 @@ if [[ $role == server ]]; then
     done
     mv -- "$work/credentials/client" "$work/install/client-bundle"
     mv -- "$work/credentials/authority" "$work/install/authority"
-    sed "s/0\.0\.0\.0:8444/0.0.0.0:$port/" "$work/release/server.yaml" >"$work/install/poludp.yaml"
-    sed -e "s/relay\.example\.net/$host/g" -e "s/:8444/:$port/" \
+    sed "s|0[.]0[.]0[.]0:8444|$listen_host:$port|" "$work/release/server.yaml" >"$work/install/poludp.yaml"
+    sed -e "s|kcp://relay[.]example[.]net:8444|kcp://$endpoint:$port|" \
+        -e "s|relay[.]example[.]net|$host|" \
         "$work/release/client.yaml" >"$work/install/client-bundle/poludp.yaml"
     if [[ $reverse == true ]]; then
         cat >>"$work/install/poludp.yaml" <<REVERSE

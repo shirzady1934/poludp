@@ -3,12 +3,17 @@
 set -eu
 
 if [ "$#" -lt 1 ] || [ "$#" -gt 2 ]; then
-    echo "Usage: $0 SERVER_DNS_NAME [NEW_OUTPUT_DIRECTORY]" >&2
+    echo "Usage: $0 SERVER_IP_OR_DOMAIN [NEW_OUTPUT_DIRECTORY]" >&2
     exit 2
 fi
 name=$1
 case "$name" in
-    *[!A-Za-z0-9.-]*|.*|*..*|*.) echo "Provide a DNS name such as relay.example.net" >&2; exit 2 ;;
+    ''|*[!A-Za-z0-9.:-]*|.*|*..*|*.)
+        echo "Provide a bare IP address or domain name" >&2
+        exit 2 ;;
+    *:*) san_type=IP ;;
+    *[!0-9.]*) san_type=DNS ;;
+    *) san_type=IP ;;
 esac
 out=${2:-credentials}
 command -v openssl >/dev/null
@@ -30,7 +35,7 @@ for role in server client; do
     {
         printf '%s\n' 'basicConstraints=critical,CA:FALSE' 'keyUsage=critical,digitalSignature'
         if [ "$role" = server ]; then
-            printf '%s\n' 'extendedKeyUsage=serverAuth' "subjectAltName=DNS:$name"
+            printf '%s\n' 'extendedKeyUsage=serverAuth' "subjectAltName=$san_type:$name"
         else
             printf '%s\n' 'extendedKeyUsage=clientAuth'
         fi

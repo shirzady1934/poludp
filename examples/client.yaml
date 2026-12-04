@@ -5,7 +5,7 @@ tls:
   ca_file: ca.pem
   cert_file: client.pem
   key_file: client.key
-  server_name: relay.example.net
+  server_name: "relay.example.net"
 
 kcp:
   key_file: kcp.key

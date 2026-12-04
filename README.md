@@ -1,16 +1,19 @@
 # poludp
 
-poludp is a resumable **KCP-over-UDP tunnel** for two machines you administer.
-It carries SOCKS5 and TCP port forwards in either direction. TCP describes the
-connections to applications at each end. The connection between the peers uses one fixed KCP-over-UDP route,
-with mutual TLS 1.3 and authenticated packet padding. The default adds
-one FEC repair packet per ten KCP data packets.
+poludp connects two machines over one authenticated **KCP-over-UDP** tunnel.
+It supports three ways to use that same connection:
 
-If the carrier drops briefly, poludp can reconnect and resume the existing
-application connection. Recovery requires the same server process and both
-application sockets to stay alive. The protocol is a custom UDP carrier.
-The endpoint and traffic patterns remain visible, and a sustained block on
-the configured endpoint stops delivery.
+| Mode | Where you connect | Where it goes |
+| --- | --- | --- |
+| SOCKS5 | Client's local proxy | Destination chosen by the application, via the server |
+| Forward TCP port | A port on the client | Fixed destination reachable from the server |
+| Reverse TCP port | A port on the server | Fixed destination reachable from the client |
+
+Mutual TLS authenticates both peers. Packet padding and forward error
+correction (FEC) are included. An application connection can resume after
+a brief interruption if both application sockets stay open and the server
+process is still running. A sustained block on the one configured UDP
+endpoint stops delivery.
 
 ## Install without Go
 
@@ -22,17 +25,20 @@ The server wizard also needs OpenSSL 3.
 
 ### 1. Set up the server
 
-Choose a DNS name that points to your server, then run these commands on it:
+Run these commands on the server:
 
 ```sh
-curl -fsSLo install-poludp.sh https://github.com/shirzady1934/poludp/releases/download/v0.2.0/install.sh
+curl -fsSLo install-poludp.sh https://github.com/shirzady1934/poludp/releases/download/v0.2.1/install.sh
 bash install-poludp.sh server
 ```
 
-Enter the name and a UDP port, or accept `8444`. When setup finishes, choose
-whether to run in the current terminal or start a systemd user service.
-Allow the chosen **UDP** port in the server and cloud firewalls. Restrict its
-source to your client's public address where possible.
+Enter the server’s **public IP address or domain** and accept UDP port
+`8444` or choose another. An IP address works without a domain. Choose
+**Start now** or **systemd user service** at the end. Keep the terminal
+open if you start it in the foreground.
+
+Allow inbound traffic on the chosen **UDP** port in the server and cloud
+firewalls. Restrict the source to the client’s public IP when possible.
 
 ### 2. Copy the client bundle and run the client wizard
 
@@ -40,12 +46,13 @@ Transfer only the `client-bundle` directory to the client by a secure method
 you already use. On the client, run:
 
 ```sh
-curl -fsSLo install-poludp.sh https://github.com/shirzady1934/poludp/releases/download/v0.2.0/install.sh
+curl -fsSLo install-poludp.sh https://github.com/shirzady1934/poludp/releases/download/v0.2.1/install.sh
 bash install-poludp.sh client
 ```
 
-Enter the local path to the copied directory when asked. Treat that bundle as a secret. The server
-wizard also creates an `authority` directory with a CA private key. Store it
+Enter the local path to the copied directory when asked. Treat that bundle as
+a secret. The server wizard also creates an `authority` directory with a CA
+private key. Store it
 offline and keep it separate from the client bundle.
 
 ### 3. Use your proxy
@@ -91,79 +98,20 @@ curl http://127.0.0.1:18080/
 To add a reverse forward to an existing installation, see
 [Reverse TCP forwarding](#reverse-tcp-forwarding) below.
 
-## Developer setup
+### Install without access to GitHub
 
-### Build from source
-
-Install Go 1.27 or later. OpenSSL 3 is needed only for credential generation.
-
-```sh
-git clone https://github.com/shirzady1934/poludp.git
-cd poludp
-go build -o poludp .
-```
-
-For a portable Linux binary on your current architecture, run
-`CGO_ENABLED=0 go build -o poludp .`. To cross-compile from another operating
-system, set `GOOS=linux` and set `GOARCH` to match the server, for example
-`amd64` or `arm64`.
-
-## Set up the two peers
-
-### 1. Choose an endpoint and generate credentials
-
-Choose a DNS name for the server, for example `relay.example.net`, and point
-it at your server. You can also dial a numeric address. In that case still
-choose a DNS-form certificate name, and use that name as `tls.server_name`
-on the client. The name is checked independently of the address used to dial.
-
-On a trusted machine, run:
+On a machine with GitHub access, get `install.sh`, `SHA256SUMS`, and the
+Linux archive for the target machine’s architecture from the
+[v0.2.1 release](https://github.com/shirzady1934/poludp/releases/tag/v0.2.1).
+Transfer those three files to the same directory on the target. Then run:
 
 ```sh
-./scripts/generate-credentials.sh relay.example.net
-cp examples/server.yaml credentials/server/poludp.yaml
-cp examples/client.yaml credentials/client/poludp.yaml
+bash ./install.sh server --assets-dir .
+# On the client, use the same release files and copy the client bundle first:
+bash ./install.sh client --assets-dir .
 ```
 
-Replace `relay.example.net` in the command and in both `client.peer` and
-`tls.server_name` in the client YAML. The script creates an offline CA,
-a separate certificate and key for each role, and a shared 32-byte KCP key.
-The peer certificates expire after one year. The directory must be new.
-
-Copy the binary and only the contents of `credentials/server/` to the server.
-Copy the binary and only the contents of `credentials/client/` to the client.
-Use a trusted transfer method. Keep `credentials/authority/` offline and
-keep the private keys and KCP key readable only by the account running poludp.
-The examples resolve relative credential paths from the YAML file's directory.
-
-### 2. Open the carrier port
-
-Allow **UDP 8444** on the server's firewall and any cloud security group.
-Restrict the source to the client's public IP when possible. The example
-server binds to `0.0.0.0:8444`. To use another UDP port, change both the server
-listener and the peer URL, and update the firewall rule.
-
-The client binds its proxy to loopback. Local users who can connect to that port
-can use the proxy. The SOCKS listener supports TCP CONNECT.
-
-### 3. Check and start both sides
-
-Run these commands in the directory containing the binary and YAML file on
-each host, starting with the server:
-
-```sh
-./poludp -config poludp.yaml -check
-./poludp -config poludp.yaml
-```
-
-On the client, try:
-
-```sh
-curl --proxy socks5h://127.0.0.1:1080 https://example.com/
-```
-
-Use SOCKS5 with remote DNS in applications that support it. With curl,
-`socks5h://` tells the server to resolve the requested hostname.
+The installer verifies the local archive against `SHA256SUMS`.
 
 ## Fixed TCP forwards
 
@@ -244,7 +192,7 @@ no local SOCKS or forward settings runs in reverse-only mode.
 | `server.kcp_listen` | UDP bind address for the KCP server |
 | `server.allow_private` | Exact destination host and port exceptions |
 | `client.peer` | Single KCP endpoint URL, for example `kcp://relay.example.net:8444` |
-| `client.socks_listen` | Local SOCKS5 bind address. Defaults to `127.0.0.1:1080` when no forwards are configured |
+| `client.socks_listen` | Local SOCKS5 bind address. Defaults to `127.0.0.1:1080` when no forward or reverse ports are configured |
 | `client.forwards` | List of loopback `listen` addresses and fixed TCP `target` addresses |
 | `server.reverse_forwards` | Named server TCP listeners. Optional `allow_public` and `client_cert_sha256` |
 | `client.reverse_forwards` | Matching names and fixed TCP targets on the client side |
@@ -260,12 +208,92 @@ or WebSocket sections from old configurations. A previous `client.peers`
 list is still accepted if it contains exactly one KCP URL. Existing padded
 KCP credentials remain usable. Match the FEC setting on both peers.
 
-## Run at boot on Linux
+## Troubleshooting
+
+- If the service fails before listening, run `-check` and check its logs for an inaccessible file, YAML error, or incompatible KCP settings.
+- If the SOCKS port accepts connections but requests time out, verify that the server is listening on the configured protocol and port. Check both the host firewall and cloud rules.
+- If TLS fails, verify the client trusts the correct CA, the certificate SAN matches `tls.server_name`, the peer roles were generated correctly, and the certificates have not expired.
+- If KCP never establishes a session, confirm the two copies of the shared key match and both peers use the same padding and FEC settings.
+- Session recovery buffers up to 2 MiB of unacknowledged application bytes per direction and retains disconnected sessions for roughly 90 seconds. A server restart or closed application socket ends the session.
+
+## Developer setup
+
+### Build from source
+
+Install Go 1.27 or later. OpenSSL 3 is needed only for credential generation.
+
+```sh
+git clone https://github.com/shirzady1934/poludp.git
+cd poludp
+go build -o poludp .
+```
+
+For a portable Linux binary on your current architecture, run
+`CGO_ENABLED=0 go build -o poludp .`. To cross-compile from another operating
+system, set `GOOS=linux` and set `GOARCH` to match the server, for example
+`amd64` or `arm64`.
+
+### Manual configuration
+
+#### 1. Generate credentials
+
+Use either a public IP address or a domain for the server certificate.
+The client verifies the same value in `tls.server_name`.
+
+On a trusted machine, run:
+
+```sh
+./scripts/generate-credentials.sh relay.example.net
+cp examples/server.yaml credentials/server/poludp.yaml
+cp examples/client.yaml credentials/client/poludp.yaml
+```
+
+Use your own IP address or domain in the credential command, in
+`client.peer`, and in `tls.server_name`. Put brackets around an IPv6 address
+in the peer URL, and omit them in `tls.server_name`. The script creates an offline CA,
+a separate certificate and key for each role, and a shared 32-byte KCP key.
+The peer certificates expire after one year. The directory must be new.
+
+Copy the binary and only the contents of `credentials/server/` to the server.
+Copy the binary and only the contents of `credentials/client/` to the client.
+Use a trusted transfer method. Keep `credentials/authority/` offline and
+keep the private keys and KCP key readable only by the account running poludp.
+The examples resolve relative credential paths from the YAML file's directory.
+
+#### 2. Open the carrier port
+
+Allow **UDP 8444** on the server's firewall and any cloud security group.
+Restrict the source to the client's public IP when possible. The example
+server binds to `0.0.0.0:8444`. To use another UDP port, change both the server
+listener and the peer URL, and update the firewall rule.
+
+The client binds its proxy to loopback. Local users who can connect to that port
+can use the proxy. The SOCKS listener supports TCP CONNECT.
+
+#### 3. Check and start both sides
+
+Run these commands in the directory containing the binary and YAML file on
+each host, starting with the server:
+
+```sh
+./poludp -config poludp.yaml -check
+./poludp -config poludp.yaml
+```
+
+On the client, try:
+
+```sh
+curl --proxy socks5h://127.0.0.1:1080 https://example.com/
+```
+
+Use SOCKS5 with remote DNS in applications that support it. With curl,
+`socks5h://` tells the server to resolve the requested hostname.
+
+### Install a system-wide service
 
 On each host, install the binary at `/usr/local/bin/poludp` and place that
 host's YAML and credentials in `/etc/poludp/`. Use a dedicated service account
-named `poludp` with read access to those files. If using WSS, give that account
-write access to the configured certificate cache directory.
+named `poludp` with read access to those files.
 
 For example, on a fresh Linux host, run the following from the build directory.
 Set `ROLE` to `server` or `client` for that host, using its credential bundle.
@@ -313,15 +341,7 @@ sudo journalctl -u poludp -n 50
 The example carrier uses an unprivileged port. If you need a public privileged
 port, forward it to the unprivileged listener using your host or load balancer.
 
-## Troubleshooting
-
-- If the service fails before listening, run `-check` and check its logs for an inaccessible file, YAML error, or incompatible KCP settings.
-- If the SOCKS port accepts connections but requests time out, verify that the server is listening on the configured protocol and port. Check both the host firewall and cloud rules.
-- If TLS fails, verify the client trusts the correct CA, the certificate SAN matches `tls.server_name`, the peer roles were generated correctly, and the certificates have not expired.
-- If KCP never establishes a session, confirm the two copies of the shared key match and both peers use the same padding and FEC settings.
-- Session recovery buffers up to 2 MiB of unacknowledged application bytes per direction and retains disconnected sessions for roughly 90 seconds. A server restart or closed application socket ends the session.
-
-## Tests
+### Tests
 
 ```sh
 go test ./...
@@ -339,7 +359,7 @@ server-side listener and exercises concurrent connections to the client.
 ### Build release archives
 
 ```sh
-./scripts/build-release.sh v0.2.0 ./release-v0.2.0
+./scripts/build-release.sh v0.2.1 ./release-v0.2.1
 ```
 
 The script generates Linux amd64 and arm64 archives, the setup installer,
