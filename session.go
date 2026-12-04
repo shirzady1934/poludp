@@ -23,6 +23,7 @@ const (
 	framePing
 	openSession
 	resumeSession
+	openReverseSession
 
 	chunkSize      = 32 * 1024
 	replayLimit    = 2 * 1024 * 1024
@@ -301,6 +302,7 @@ type serverSession struct {
 type sessions struct {
 	mu      sync.Mutex
 	streams map[sessionID]*serverSession
+	reverse map[string]*reverseListener
 	limit   int
 }
 
@@ -377,6 +379,14 @@ func (r *sessions) outside(root context.Context, c net.Conn, allowed map[string]
 			r.release(id, entry, true)
 			return
 		}
+	case openReverseSession:
+		if ack != 0 {
+			return
+		}
+		entry = r.openReverse(root, c, id, identity)
+		if entry == nil {
+			return
+		}
 	case resumeSession:
 		r.mu.Lock()
 		entry = r.streams[id]
@@ -445,11 +455,10 @@ func reconnect(ctx context.Context, cfg carrierSettings, peer string, id session
 	return c, binary.BigEndian.Uint64(b), nil
 }
 
-func resume(root context.Context, initial net.Conn, peers []string, cfg carrierSettings, id sessionID, s *session) {
+func resume(root context.Context, initial net.Conn, peer string, cfg carrierSettings, id sessionID, s *session) {
 	defer s.close()
 	carrier := initial
 	var ack uint64
-	next := 0
 	for {
 		if err := s.attach(root, carrier, ack); err == nil || errors.Is(err, errSessionClosed) || root.Err() != nil {
 			return
@@ -457,12 +466,11 @@ func resume(root context.Context, initial net.Conn, peers []string, cfg carrierS
 		ctx, cancel := context.WithTimeout(root, retention)
 		for {
 			var err error
-			carrier, ack, err = reconnect(ctx, cfg, peers[next], id, s)
-			next = (next + 1) % len(peers)
+			carrier, ack, err = reconnect(ctx, cfg, peer, id, s)
 			if err == nil {
 				break
 			}
-			if errors.Is(err, errSessionGone) && len(peers) == 1 {
+			if errors.Is(err, errSessionGone) {
 				cancel()
 				return
 			}

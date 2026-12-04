@@ -1,10 +1,10 @@
 # poludp
 
-poludp is a resumable TCP proxy for two machines you administer. The client
-exposes SOCKS5 and optional fixed TCP forwards. The server opens separate
-connections to the destinations. By default in the examples, the connection
-between the two peers uses padded KCP over UDP, with mutual TLS 1.3 and one
-forward error correction (FEC) repair packet per ten KCP data packets.
+poludp is a resumable **KCP-over-UDP tunnel** for two machines you administer.
+It carries SOCKS5 and TCP port forwards in either direction. TCP describes the
+connections to applications at each end. The connection between the peers uses one fixed KCP-over-UDP route,
+with mutual TLS 1.3 and authenticated packet padding. The default adds
+one FEC repair packet per ten KCP data packets.
 
 If the carrier drops briefly, poludp can reconnect and resume the existing
 application connection. Recovery requires the same server process and both
@@ -25,7 +25,7 @@ The server wizard also needs OpenSSL 3.
 Choose a DNS name that points to your server, then run these commands on it:
 
 ```sh
-curl -fsSLo install-poludp.sh https://github.com/shirzady1934/poludp/releases/download/v0.1.1/install.sh
+curl -fsSLo install-poludp.sh https://github.com/shirzady1934/poludp/releases/download/v0.2.0/install.sh
 bash install-poludp.sh server
 ```
 
@@ -40,7 +40,7 @@ Transfer only the `client-bundle` directory to the client by a secure method
 you already use. On the client, run:
 
 ```sh
-curl -fsSLo install-poludp.sh https://github.com/shirzady1934/poludp/releases/download/v0.1.1/install.sh
+curl -fsSLo install-poludp.sh https://github.com/shirzady1934/poludp/releases/download/v0.2.0/install.sh
 bash install-poludp.sh client
 ```
 
@@ -69,6 +69,27 @@ For startup before login, a system administrator may need to enable lingering
 for the service account. Run `bash install-poludp.sh --help` for install-only
 mode, custom directories, and installation with release files downloaded
 elsewhere. The installer preserves an existing installation or service.
+
+### Optional: open a server-side port to a client service
+
+For a fresh server setup, run the wizard with `--reverse`:
+
+```sh
+bash install-poludp.sh server --reverse
+```
+
+By default, this creates a server listener at `127.0.0.1:18080` and forwards
+it through the UDP tunnel to `127.0.0.1:8080` on the client. The client
+bundle includes the matching configuration. Run your service on the client
+first. Then, on the **server**, connect to `127.0.0.1:18080`. For an HTTP
+service, for example:
+
+```sh
+curl http://127.0.0.1:18080/
+```
+
+To add a reverse forward to an existing installation, see
+[Reverse TCP forwarding](#reverse-tcp-forwarding) below.
 
 ## Developer setup
 
@@ -104,7 +125,7 @@ cp examples/server.yaml credentials/server/poludp.yaml
 cp examples/client.yaml credentials/client/poludp.yaml
 ```
 
-Replace `relay.example.net` in the command and in both `client.peers` and
+Replace `relay.example.net` in the command and in both `client.peer` and
 `tls.server_name` in the client YAML. The script creates an offline CA,
 a separate certificate and key for each role, and a shared 32-byte KCP key.
 The peer certificates expire after one year. The directory must be new.
@@ -152,8 +173,7 @@ destination. You may use fixed forwards with or without a SOCKS listener.
 ```yaml
 client:
   socks_listen: "127.0.0.1:1080"
-  peers:
-    - "kcp://relay.example.net:8444"
+  peer: "kcp://relay.example.net:8444"
   forwards:
     - listen: "127.0.0.1:1443"
       target: "example.com:443"
@@ -164,6 +184,52 @@ specific private destination, add its exact host and port under
 `server.allow_private`, for example `"127.0.0.1:8080"`. Only permit targets
 you intend to expose to authenticated clients.
 
+## Reverse TCP forwarding
+
+Add matching entries to the existing `server` and `client` YAML sections:
+
+```yaml
+# On the server
+server:
+  kcp_listen: "0.0.0.0:8444"
+  reverse_forwards:
+    - name: local-app
+      listen: "127.0.0.1:18080"
+```
+
+```yaml
+# On the client
+client:
+  peer: "kcp://relay.example.net:8444"
+  reverse_forwards:
+    - name: local-app
+      target: "127.0.0.1:8080"
+```
+
+The client opens an authenticated carrier to the server and waits for
+connections. The server only offers connections for names it has configured.
+The client chooses the destination from its own YAML. If a carrier drops
+after the connection starts, the same session-resume mechanism applies.
+
+A server listener is loopback-only by default. To expose it to another host,
+bind an explicit non-loopback IP and set `allow_public: true` on that entry.
+Incoming callers have the access level of the forwarded service. Restrict
+the listening port with a firewall and use application authentication
+where appropriate.
+
+If several distinct clients share a CA, set `client_cert_sha256` on the
+server entry to pin that forward to one client certificate. Use the
+64 hexadecimal characters of its SHA-256 fingerprint, without colons:
+
+```sh
+openssl x509 -in client.pem -noout -fingerprint -sha256
+```
+
+Each configured reverse name can hold one idle registration while it waits
+for a connection. Leave spare capacity in `connection_limit` for these
+registrations as well as active streams. A client with reverse forwards and
+no local SOCKS or forward settings runs in reverse-only mode.
+
 ## Configuration reference
 
 | YAML setting | Meaning |
@@ -173,37 +239,26 @@ you intend to expose to authenticated clients.
 | `tls.ca_file`, `tls.cert_file`, `tls.key_file` | Private CA certificate, peer certificate, and peer private key |
 | `tls.server_name` | Expected server certificate SAN on the client |
 | `kcp.key_file` | Shared raw 32-byte KCP key |
-| `kcp.padding` | Authenticated variable-length UDP padding. Match on both peers. Defaults to false |
-| `kcp.repair_packets` | 0–3 repair packets per ten data packets. Match on both peers. Defaults to 0 |
-| `server.kcp_listen`, `server.quic_listen` | UDP bind addresses for KCP and QUIC |
-| `server.tls_listen`, `server.https_listen` | TCP bind addresses for direct TLS and HTTPS WebSocket |
+| `kcp.padding` | Authenticated variable-length UDP padding. Always enabled; omit the field or set it to true |
+| `kcp.repair_packets` | 0–3 repair packets per ten data packets. Match on both peers. Defaults to 1 |
+| `server.kcp_listen` | UDP bind address for the KCP server |
 | `server.allow_private` | Exact destination host and port exceptions |
-| `client.peers` | Ordered carrier URLs. Use one entry to keep the route fixed |
+| `client.peer` | Single KCP endpoint URL, for example `kcp://relay.example.net:8444` |
 | `client.socks_listen` | Local SOCKS5 bind address. Defaults to `127.0.0.1:1080` when no forwards are configured |
 | `client.forwards` | List of loopback `listen` addresses and fixed TCP `target` addresses |
-| `websocket.token_file` | Matching bearer token file on both peers for WSS |
-| `websocket.domain`, `websocket.certificate_cache` | Public hostname and persistent ACME cache on the HTTPS server |
-| `websocket.omit_sni` | Optional client setting for a dedicated WSS endpoint. The URL hostname and certificate chain are still verified |
+| `server.reverse_forwards` | Named server TCP listeners. Optional `allow_public` and `client_cert_sha256` |
+| `client.reverse_forwards` | Matching names and fixed TCP targets on the client side |
 
 poludp rejects unknown YAML keys. Run `-check` after editing YAML or renewing
 credentials. It checks files and settings without opening listeners.
 
-### Optional carriers
+### Upgrading from v0.1.x
 
-The example uses a single KCP route. Other supported URLs are
-`quic://relay.example.net:8445`, `tls://relay.example.net:8446`, and
-`wss://relay.example.net/connect`. Enable the corresponding server listener
-and open the correct UDP or TCP port. Use distinct UDP ports for KCP and QUIC.
-With more than one peer URL, the client tries them in order. Resuming a session
-through another carrier requires it to reach the original server process.
-
-For WSS, set `server.https_listen`, `websocket.domain` and
-`websocket.certificate_cache` on the server. Make public TCP 443 reach that
-listener so ACME TLS-ALPN validation can obtain and renew the public
-certificate. Use `openssl rand -hex 32 > web.token` to generate a matching
-token file for both peers. Keep the inner private-CA credentials configured.
-A normal HTTPS page is served at `/`. The `/connect` endpoint requires the
-token and then verifies mutual TLS inside the WebSocket.
+The current release uses padded KCP as its only carrier. Set
+`server.kcp_listen` and `client.peer`, and remove any unused listener
+or WebSocket sections from old configurations. A previous `client.peers`
+list is still accepted if it contains exactly one KCP URL. Existing padded
+KCP credentials remain usable. Match the FEC setting on both peers.
 
 ## Run at boot on Linux
 
@@ -273,16 +328,18 @@ go test ./...
 go vet ./...
 go build -o poludp .
 python3 tests/check_resume.py ./poludp
+python3 tests/check_reverse.py ./poludp
 ```
 
 The integration test requires Python 3 and OpenSSL. It opens temporary
-loopback sockets, interrupts the carrier and verifies that the application
-receives the original bytes.
+loopback sockets, temporarily drops UDP traffic and checks that the original application
+socket still transfers the correct bytes. The reverse test starts a
+server-side listener and exercises concurrent connections to the client.
 
 ### Build release archives
 
 ```sh
-./scripts/build-release.sh v0.1.1 ./release-v0.1.1
+./scripts/build-release.sh v0.2.0 ./release-v0.2.0
 ```
 
 The script generates Linux amd64 and arm64 archives, the setup installer,

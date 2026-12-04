@@ -18,11 +18,9 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
-	"strings"
 	"syscall"
 	"time"
 
-	"github.com/quic-go/quic-go"
 	"github.com/xtaci/kcp-go/v5"
 )
 
@@ -187,35 +185,34 @@ type halfCloser interface {
 	CloseWrite() error
 }
 
-func remote(root context.Context, peers []string, cfg carrierSettings, destination string, id sessionID) (net.Conn, byte) {
+func remote(root context.Context, peer string, cfg carrierSettings, destination string, id sessionID) (net.Conn, byte) {
 	wire, err := encode(destination)
 	if err != nil {
 		return nil, 8
 	}
-	for _, peer := range peers {
-		c, err := dialCarrier(root, cfg, peer)
-		if err != nil {
-			continue
-		}
-		_ = c.SetDeadline(time.Now().Add(handshakeTimeout))
-		_, err = c.Write(append(sessionHeader(openSession, id, 0), wire...))
-		if err == nil {
-			b, err := read(c, 10)
-			if err == nil && b[0] == 5 && b[3] == 1 {
-				if b[1] != 0 {
-					c.Close()
-					return nil, b[1]
-				}
-				_ = c.SetDeadline(time.Time{})
-				return c, 0
-			}
-		}
-		c.Close()
+	c, err := dialCarrier(root, cfg, peer)
+	if err != nil {
+		return nil, 4
 	}
-	return nil, 4
+	_ = c.SetDeadline(time.Now().Add(handshakeTimeout))
+	if _, err := c.Write(append(sessionHeader(openSession, id, 0), wire...)); err != nil {
+		c.Close()
+		return nil, 4
+	}
+	b, err := read(c, 10)
+	if err != nil || b[0] != 5 || b[3] != 1 {
+		c.Close()
+		return nil, 4
+	}
+	if b[1] != 0 {
+		c.Close()
+		return nil, b[1]
+	}
+	_ = c.SetDeadline(time.Time{})
+	return c, 0
 }
 
-func inside(root context.Context, c net.Conn, peers []string, cfg carrierSettings, fixed string) {
+func inside(root context.Context, c net.Conn, peer string, cfg carrierSettings, fixed string) {
 	_ = c.SetDeadline(time.Now().Add(handshakeTimeout))
 	destination := fixed
 	if fixed == "" {
@@ -231,7 +228,7 @@ func inside(root context.Context, c net.Conn, peers []string, cfg carrierSetting
 		}
 	}
 	id := newID()
-	target, code := remote(root, peers, cfg, destination, id)
+	target, code := remote(root, peer, cfg, destination, id)
 	if target != nil {
 		defer target.Close()
 	}
@@ -243,7 +240,7 @@ func inside(root context.Context, c net.Conn, peers []string, cfg carrierSetting
 	}
 	if target != nil {
 		_ = c.SetDeadline(time.Time{})
-		resume(root, target, peers, cfg, id, newSession(c))
+		resume(root, target, peer, cfg, id, newSession(c))
 	}
 }
 
@@ -282,43 +279,22 @@ func (o options) loadSettings() (carrierSettings, error) {
 	if err != nil {
 		return carrierSettings{}, err
 	}
-	if o.kcpParity < 0 || o.kcpParity > 3 {
-		return carrierSettings{}, errors.New("KCP FEC parity must be between 0 and 3")
-	}
-	settings := carrierSettings{tls: cfg, webNoSNI: o.webNoSNI}
+	settings := carrierSettings{tls: cfg}
 	if o.kcpParity > 0 {
 		settings.fecData, settings.fecParity = 10, o.kcpParity
 	}
-	if o.webListen != "" || hasPeer(o.peers, "wss://") {
-		token, err := os.ReadFile(o.webToken)
-		if err != nil {
-			return carrierSettings{}, err
-		}
-		settings.webToken = strings.TrimSpace(string(token))
-		if len(settings.webToken) < 32 {
-			return carrierSettings{}, errors.New("WebSocket token must contain at least 32 characters")
-		}
+	key, err := os.ReadFile(o.kcpKey)
+	if err != nil {
+		return carrierSettings{}, fmt.Errorf("kcp.key_file: %w", err)
 	}
-	if o.webListen != "" && (o.webDomain == "" || o.webCache == "") {
-		return carrierSettings{}, errors.New("HTTPS listener requires websocket.domain and websocket.certificate_cache")
+	if len(key) != 32 {
+		return carrierSettings{}, errors.New("kcp.key_file must contain exactly 32 raw bytes")
 	}
-	if o.kcpListen != "" || hasPeer(o.peers, "kcp://") {
-		key, err := os.ReadFile(o.kcpKey)
-		if err != nil {
-			return carrierSettings{}, err
-		}
-		if len(key) != 32 {
-			return carrierSettings{}, errors.New("KCP key must contain exactly 32 bytes")
-		}
-		if o.kcpPad {
-			settings.padding, err = newPacketPadding(key, o.mode == "server")
-		} else {
-			settings.kcp, err = kcp.NewAESGCMCrypt(key)
-		}
-		if err != nil {
-			return carrierSettings{}, err
-		}
+	settings.padding, err = newPacketPadding(key, o.mode == "server")
+	if err != nil {
+		return carrierSettings{}, err
 	}
+
 	return settings, nil
 }
 
@@ -326,57 +302,40 @@ func run(root context.Context, o options, settings carrierSettings) error {
 	cfg := settings.tls
 	limit := make(chan struct{}, o.limit)
 	if o.mode == "server" {
-		if o.listen == "" && o.quicListen == "" && o.kcpListen == "" && o.webListen == "" {
-			return errors.New("server requires at least one carrier listener")
-		}
 		allowed := make(map[string]bool)
 		for _, v := range o.allowed {
 			allowed[v] = true
 		}
-		registry := sessions{streams: make(map[sessionID]*serverSession), limit: o.limit}
+		registry := sessions{
+			streams: make(map[sessionID]*serverSession), limit: o.limit,
+			reverse: make(map[string]*reverseListener),
+		}
+		results := make(chan error, 1+len(o.reverseBinds))
+		for _, binding := range o.reverseBinds {
+			l, err := net.Listen("tcp", binding.Listen)
+			if err != nil {
+				return fmt.Errorf("reverse forward %s: %w", binding.Name, err)
+			}
+			defer l.Close()
+			reverse := &reverseListener{connections: make(chan net.Conn), fingerprint: binding.Fingerprint}
+			registry.reverse[binding.Name] = reverse
+			log.Printf("reverse listener %s at %s", binding.Name, l.Addr())
+			go func() { results <- reverse.accept(root, l) }()
+		}
+		udp, err := net.ListenPacket("udp", o.kcpListen)
+		if err != nil {
+			return err
+		}
+		defer udp.Close()
+		l, err := kcp.ServeConn(nil, settings.fecData, settings.fecParity, paddedPackets{PacketConn: udp, padding: settings.padding})
+		if err != nil {
+			return err
+		}
+		defer l.Close()
 		handle := func(c net.Conn) { registry.outside(root, c, allowed) }
-		results := make(chan error, 4)
-		if o.listen != "" {
-			l, err := tls.Listen("tcp", o.listen, cfg)
-			if err != nil {
-				return err
-			}
-			defer l.Close()
-			log.Printf("direct TLS listener at %s", l.Addr())
-			go func() { results <- serve(root, listener{l, handle}, limit) }()
-		}
-		if o.quicListen != "" {
-			l, err := quic.ListenAddr(o.quicListen, quicTLS(cfg), quicConfig())
-			if err != nil {
-				return err
-			}
-			defer l.Close()
-			log.Printf("direct QUIC listener at %s", l.Addr())
-			go func() { results <- acceptQUIC(root, l, limit, handle) }()
-		}
-		if o.kcpListen != "" {
-			var l *kcp.Listener
-			var err error
-			if settings.padding == nil {
-				l, err = kcp.ListenWithOptions(o.kcpListen, settings.kcp, settings.fecData, settings.fecParity)
-			} else {
-				udp, listenErr := net.ListenPacket("udp", o.kcpListen)
-				if listenErr != nil {
-					return listenErr
-				}
-				defer udp.Close()
-				l, err = kcp.ServeConn(nil, settings.fecData, settings.fecParity, paddedPackets{PacketConn: udp, padding: settings.padding})
-			}
-			if err != nil {
-				return err
-			}
-			defer l.Close()
-			log.Printf("direct KCP listener at %s", l.Addr())
-			go func() { results <- serve(root, listener{kcpListener{l, cfg, settings.padding != nil}, handle}, limit) }()
-		}
-		if o.webListen != "" {
-			go func() { results <- serveWeb(root, o.webListen, o.webDomain, o.webCache, settings, limit, handle) }()
-		}
+		log.Printf("KCP/UDP listener at %s", l.Addr())
+		go func() { results <- serve(root, listener{kcpListener{l, cfg}, handle}, limit) }()
+
 		select {
 		case err := <-results:
 			return err
@@ -392,14 +351,22 @@ func run(root context.Context, o options, settings carrierSettings) error {
 			return err
 		}
 		defer l.Close()
-		listeners = append(listeners, listener{l, func(c net.Conn) { inside(root, c, o.peers, settings, target) }})
+		listeners = append(listeners, listener{l, func(c net.Conn) { inside(root, c, o.peer, settings, target) }})
 		log.Printf("local listener at %s", l.Addr())
 	}
 	results := make(chan error, len(listeners))
 	for _, l := range listeners {
 		go func() { results <- serve(root, l, limit) }()
 	}
-	return <-results
+	for _, target := range o.reverseTargets {
+		go serveReverseClient(root, settings, o.peer, target, limit)
+	}
+	select {
+	case err := <-results:
+		return err
+	case <-root.Done():
+		return root.Err()
+	}
 }
 
 func main() {

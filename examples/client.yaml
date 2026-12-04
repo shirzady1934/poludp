@@ -14,8 +14,7 @@ kcp:
 
 client:
   socks_listen: "127.0.0.1:1080"
-  peers:
-    - "kcp://relay.example.net:8444"
+  peer: "kcp://relay.example.net:8444"
   # forwards:
   #   - listen: "127.0.0.1:1443"
   #     target: "example.com:443"

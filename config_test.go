@@ -20,8 +20,7 @@ kcp:
   padding: true
   repair_packets: 1
 client:
-  peers:
-    - "kcp://relay.example.net:8444"
+  peer: "kcp://relay.example.net:8444"
 `
 
 func TestLoadClientConfig(t *testing.T) {
@@ -37,7 +36,7 @@ func TestLoadClientConfig(t *testing.T) {
 	if cfg.ca != filepath.Join(dir, "ca.pem") || cfg.kcpKey != filepath.Join(dir, "kcp.key") {
 		t.Fatalf("credential paths did not resolve from the YAML directory: %+v", cfg)
 	}
-	if cfg.limit != 32 || cfg.kcpParity != 1 || !cfg.kcpPad ||
+	if cfg.limit != 32 || cfg.kcpParity != 1 ||
 		len(cfg.bindings) != 1 || cfg.bindings[0].Listen != "127.0.0.1:1080" {
 		t.Fatalf("unexpected client settings: %+v", cfg)
 	}
@@ -49,6 +48,9 @@ func TestRejectInvalidConfig(t *testing.T) {
 		"second document":   clientYAML + "---\nmode: server\n",
 		"duplicate key":     clientYAML + "mode: server\n",
 		"nonlocal SOCKS":    clientYAML + "  socks_listen: \"0.0.0.0:1080\"\n",
+		"multiple peers":    clientYAML + "  peers: [kcp://relay.example.net:8445]\n",
+		"alternate carrier": strings.ReplaceAll(clientYAML, "kcp://", "tls://"),
+		"padding disabled":  strings.ReplaceAll(clientYAML, "padding: true", "padding: false"),
 		"peer missing port": strings.ReplaceAll(clientYAML, ":8444", ""),
 	} {
 		t.Run(name, func(t *testing.T) {

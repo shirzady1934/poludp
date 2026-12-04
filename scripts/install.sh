@@ -3,12 +3,13 @@
 set -euo pipefail
 
 repository=https://github.com/shirzady1934/poludp
-version=v0.1.1
+version=v0.2.0
 default_prefix="$HOME/.local/share/poludp"
 prefix=$default_prefix
 assets=
 action=
 role=
+reverse=false
 
 die() {
     printf 'Error: %s\n' "$*" >&2
@@ -23,6 +24,7 @@ Without a role, opens an interactive server/client menu.
   --prefix DIR       Installation directory (default: ~/.local/share/poludp)
   --assets-dir DIR   Use previously downloaded release files
   --version TAG      Download a specific release
+  --reverse         Server wizard also configures a reverse forward
   --install-only    Finish after setup without starting a service
   -h, --help        Show this help
 HELP
@@ -40,6 +42,7 @@ while (($#)); do
             esac
             shift ;;
         --install-only) action=install ;;
+        --reverse) reverse=true ;;
         -h|--help) usage; exit 0 ;;
         *) usage >&2; die "Unknown option: $1" ;;
     esac
@@ -52,7 +55,7 @@ case $(uname -m) in
     aarch64|arm64) arch=arm64 ;;
     *) die 'Supported architectures: x86-64 and ARM64' ;;
 esac
-[[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'Use a release tag such as v0.1.1'
+[[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'Use a release tag such as v0.2.0'
 for tool in tar sha256sum realpath install awk sed; do
     command -v "$tool" >/dev/null || die "Install $tool and run this again"
 done
@@ -78,6 +81,14 @@ if [[ -z $role ]]; then
     esac
 fi
 
+if [[ $role != server && $reverse == true ]]; then
+    die '--reverse is a server setup option; the client reads it from the bundle'
+fi
+
+valid_port() {
+    [[ $1 =~ ^[1-9][0-9]{0,4}$ ]] && (($1 >= 1024 && $1 <= 65535))
+}
+
 if [[ $role == server ]]; then
     command -v openssl >/dev/null || die 'Install OpenSSL 3 before setting up the server'
     ask 'Server DNS name (for example relay.example.net): '
@@ -86,8 +97,16 @@ if [[ $role == server ]]; then
         die 'Provide a DNS name using letters, digits, hyphens and dots'
     ask 'Server UDP port [8444]: '
     port=${answer:-8444}
-    [[ $port =~ ^[1-9][0-9]{0,4}$ ]] && ((port >= 1024 && port <= 65535)) ||
-        die 'Provide a UDP port from 1024 through 65535'
+    valid_port "$port" || die 'Provide a UDP port from 1024 through 65535'
+    if [[ $reverse == true ]]; then
+        ask 'Server-side loopback TCP port [18080]: '
+        reverse_port=${answer:-18080}
+        valid_port "$reverse_port" || die 'Provide a server TCP port from 1024 through 65535'
+        ask 'Port of the service on client loopback [8080]: '
+        target_port=${answer:-8080}
+        [[ $target_port =~ ^[1-9][0-9]{0,4}$ ]] && ((target_port <= 65535)) ||
+            die 'Provide a destination TCP port from 1 through 65535'
+    fi
 else
     ask 'Path to the client-bundle directory from the server: '
     bundle=$answer
@@ -134,6 +153,18 @@ if [[ $role == server ]]; then
     sed "s/0\.0\.0\.0:8444/0.0.0.0:$port/" "$work/release/server.yaml" >"$work/install/poludp.yaml"
     sed -e "s/relay\.example\.net/$host/g" -e "s/:8444/:$port/" \
         "$work/release/client.yaml" >"$work/install/client-bundle/poludp.yaml"
+    if [[ $reverse == true ]]; then
+        cat >>"$work/install/poludp.yaml" <<REVERSE
+  reverse_forwards:
+    - name: service
+      listen: "127.0.0.1:$reverse_port"
+REVERSE
+        cat >>"$work/install/client-bundle/poludp.yaml" <<REVERSE
+  reverse_forwards:
+    - name: service
+      target: "127.0.0.1:$target_port"
+REVERSE
+    fi
     "$work/install/poludp" -config "$work/install/client-bundle/poludp.yaml" -check
 else
     for item in poludp.yaml ca.pem client.pem client.key kcp.key; do
@@ -147,6 +178,9 @@ mv -T --no-clobber -- "$work/install" "$prefix"
 printf '\nInstalled poludp in %s\n' "$prefix"
 if [[ $role == server ]]; then
     printf 'Allow inbound UDP %s on the server and cloud firewall.\n' "$port"
+    if [[ $reverse == true ]]; then
+        printf 'Reverse TCP forward: server 127.0.0.1:%s to client 127.0.0.1:%s.\n' "$reverse_port" "$target_port"
+    fi
     printf 'Securely copy this directory to the client: %s/client-bundle\n' "$prefix"
     printf 'Back up %s/authority offline. It contains the CA private key.\n' "$prefix"
 else

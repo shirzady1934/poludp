@@ -3,6 +3,7 @@
 package main
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -27,31 +28,25 @@ type config struct {
 	} `yaml:"tls"`
 	KCP struct {
 		KeyFile       string `yaml:"key_file"`
-		Padding       bool   `yaml:"padding"`
+		Padding       *bool  `yaml:"padding"`
 		RepairPackets int    `yaml:"repair_packets"`
 	} `yaml:"kcp"`
-	Server    *serverConfig `yaml:"server"`
-	Client    *clientConfig `yaml:"client"`
-	WebSocket struct {
-		TokenFile string `yaml:"token_file"`
-		Domain    string `yaml:"domain"`
-		CertCache string `yaml:"certificate_cache"`
-		OmitSNI   bool   `yaml:"omit_sni"`
-	} `yaml:"websocket"`
+	Server *serverConfig `yaml:"server"`
+	Client *clientConfig `yaml:"client"`
 }
 
 type serverConfig struct {
-	KCPListen    string   `yaml:"kcp_listen"`
-	TLSListen    string   `yaml:"tls_listen"`
-	QUICListen   string   `yaml:"quic_listen"`
-	HTTPSListen  string   `yaml:"https_listen"`
-	AllowPrivate []string `yaml:"allow_private"`
+	KCPListen       string        `yaml:"kcp_listen"`
+	AllowPrivate    []string      `yaml:"allow_private"`
+	ReverseForwards []reverseBind `yaml:"reverse_forwards"`
 }
 
 type clientConfig struct {
-	SOCKSListen string    `yaml:"socks_listen"`
-	Peers       []string  `yaml:"peers"`
-	Forwards    []binding `yaml:"forwards"`
+	SOCKSListen     string          `yaml:"socks_listen"`
+	Peer            string          `yaml:"peer"`
+	Peers           []string        `yaml:"peers"`
+	Forwards        []binding       `yaml:"forwards"`
+	ReverseForwards []reverseTarget `yaml:"reverse_forwards"`
 }
 
 type binding struct {
@@ -59,14 +54,26 @@ type binding struct {
 	Target string `yaml:"target"`
 }
 
+type reverseBind struct {
+	Name        string `yaml:"name"`
+	Listen      string `yaml:"listen"`
+	AllowPublic bool   `yaml:"allow_public"`
+	Fingerprint string `yaml:"client_cert_sha256"`
+}
+
+type reverseTarget struct {
+	Name   string `yaml:"name"`
+	Target string `yaml:"target"`
+}
+
 type options struct {
-	mode, listen, quicListen, kcpListen, serverName string
-	webListen, webDomain, webCache, webToken        string
-	cert, key, ca, kcpKey                           string
-	peers, allowed                                  []string
-	bindings                                        []binding
-	kcpPad, webNoSNI                                bool
-	limit, kcpParity                                int
+	mode, kcpListen, serverName, peer string
+	cert, key, ca, kcpKey             string
+	allowed                           []string
+	bindings                          []binding
+	reverseBinds                      []reverseBind
+	reverseTargets                    []reverseTarget
+	limit, kcpParity                  int
 }
 
 func loadConfig(path string) (options, error) {
@@ -77,6 +84,7 @@ func loadConfig(path string) (options, error) {
 	defer file.Close()
 
 	c := config{Limit: 32}
+	c.KCP.RepairPackets = 1
 	decoder := yaml.NewDecoder(file, yaml.Strict())
 	if err := decoder.Decode(&c); err != nil {
 		return options{}, fmt.Errorf("%s: %w", path, err)
@@ -103,9 +111,7 @@ func (c config) options(base string) (options, error) {
 		mode: c.Mode, limit: c.Limit,
 		ca: relative(c.TLS.CAFile), cert: relative(c.TLS.CertFile), key: relative(c.TLS.KeyFile),
 		serverName: c.TLS.ServerName, kcpKey: relative(c.KCP.KeyFile),
-		kcpPad: c.KCP.Padding, kcpParity: c.KCP.RepairPackets,
-		webToken: relative(c.WebSocket.TokenFile), webDomain: c.WebSocket.Domain,
-		webCache: relative(c.WebSocket.CertCache), webNoSNI: c.WebSocket.OmitSNI,
+		kcpParity: c.KCP.RepairPackets,
 	}
 	if o.limit < 1 {
 		return o, errors.New("connection_limit must be positive")
@@ -121,20 +127,9 @@ func (c config) options(base string) (options, error) {
 		if c.Server == nil || c.Client != nil {
 			return o, errors.New("mode server requires a server section")
 		}
-		o.listen, o.kcpListen = c.Server.TLSListen, c.Server.KCPListen
-		o.quicListen, o.webListen = c.Server.QUICListen, c.Server.HTTPSListen
-		if o.listen == "" && o.kcpListen == "" && o.quicListen == "" && o.webListen == "" {
-			return o, errors.New("server requires at least one listener")
-		}
-		for _, field := range []struct{ name, address string }{
-			{"tls_listen", o.listen}, {"kcp_listen", o.kcpListen},
-			{"quic_listen", o.quicListen}, {"https_listen", o.webListen},
-		} {
-			if field.address != "" {
-				if _, err := splitAddress(field.address, true); err != nil {
-					return o, fmt.Errorf("server.%s: %w", field.name, err)
-				}
-			}
+		o.kcpListen = c.Server.KCPListen
+		if _, err := splitAddress(o.kcpListen, true); err != nil {
+			return o, fmt.Errorf("server.kcp_listen: %w", err)
 		}
 		for _, target := range c.Server.AllowPrivate {
 			if _, err := encode(target); err != nil {
@@ -142,19 +137,54 @@ func (c config) options(base string) (options, error) {
 			}
 		}
 		o.allowed = c.Server.AllowPrivate
+		seen := map[string]bool{}
+		for _, forward := range c.Server.ReverseForwards {
+			if err := validateReverseName(seen, forward.Name); err != nil {
+				return o, fmt.Errorf("server.reverse_forwards: %w", err)
+			}
+			host, err := splitAddress(forward.Listen, true)
+			ip := net.ParseIP(host)
+			if err != nil || ip == nil || (!ip.IsLoopback() && !forward.AllowPublic) {
+				return o, fmt.Errorf("reverse listener %q requires an explicit IP and port; non-loopback binds require allow_public: true", forward.Listen)
+			}
+			if forward.Fingerprint != "" {
+				digest, err := hex.DecodeString(forward.Fingerprint)
+				if err != nil || len(digest) != 32 {
+					return o, fmt.Errorf("reverse forward %q client_cert_sha256 must be 64 hexadecimal characters", forward.Name)
+				}
+				forward.Fingerprint = strings.ToLower(forward.Fingerprint)
+			}
+			o.reverseBinds = append(o.reverseBinds, forward)
+		}
 	case "client":
 		if c.Client == nil || c.Server != nil {
 			return o, errors.New("mode client requires a client section")
 		}
-		if o.serverName == "" || len(c.Client.Peers) == 0 {
-			return o, errors.New("client.peers and tls.server_name are required")
-		}
-		for _, peer := range c.Client.Peers {
-			if err := validatePeer(peer); err != nil {
-				return o, fmt.Errorf("client.peers: %w", err)
+		peer := c.Client.Peer
+		if len(c.Client.Peers) > 0 {
+			if peer != "" || len(c.Client.Peers) != 1 {
+				return o, errors.New("use exactly one KCP endpoint in client.peer")
 			}
+			peer = c.Client.Peers[0]
 		}
-		o.peers = c.Client.Peers
+		if o.serverName == "" {
+			return o, errors.New("tls.server_name is required on the client")
+		}
+		address, err := parsePeer(peer)
+		if err != nil {
+			return o, fmt.Errorf("client.peer: %w", err)
+		}
+		o.peer = address
+		names := map[string]bool{}
+		for _, forward := range c.Client.ReverseForwards {
+			if err := validateReverseName(names, forward.Name); err != nil {
+				return o, fmt.Errorf("client.reverse_forwards: %w", err)
+			}
+			if _, err := splitAddress(forward.Target, false); err != nil {
+				return o, fmt.Errorf("reverse target %q: %w", forward.Target, err)
+			}
+			o.reverseTargets = append(o.reverseTargets, forward)
+		}
 		if c.Client.SOCKSListen != "" {
 			o.bindings = append(o.bindings, binding{Listen: c.Client.SOCKSListen})
 		}
@@ -164,7 +194,7 @@ func (c config) options(base string) (options, error) {
 			}
 			o.bindings = append(o.bindings, forward)
 		}
-		if len(o.bindings) == 0 {
+		if len(o.bindings) == 0 && len(o.reverseTargets) == 0 {
 			o.bindings = append(o.bindings, binding{Listen: "127.0.0.1:1080"})
 		}
 		seen := make(map[string]bool)
@@ -182,25 +212,26 @@ func (c config) options(base string) (options, error) {
 	default:
 		return o, errors.New("mode must be client or server")
 	}
-	if (o.kcpListen != "" || hasPeer(o.peers, "kcp://")) && o.kcpKey == "" {
-		return o, errors.New("kcp.key_file is required for KCP")
+	if o.kcpKey == "" {
+		return o, errors.New("kcp.key_file is required")
 	}
-	if (o.webListen != "" || hasPeer(o.peers, "wss://")) && o.webToken == "" {
-		return o, errors.New("websocket.token_file is required for WebSocket")
-	}
-	if o.webListen != "" && (o.webDomain == "" || o.webCache == "") {
-		return o, errors.New("websocket.domain and websocket.certificate_cache are required for an HTTPS listener")
+	if c.KCP.Padding != nil && !*c.KCP.Padding {
+		return o, errors.New("kcp.padding cannot be disabled")
 	}
 	return o, nil
 }
 
-func hasPeer(peers []string, prefix string) bool {
-	for _, peer := range peers {
-		if strings.HasPrefix(peer, prefix) {
-			return true
-		}
+func validateReverseName(seen map[string]bool, name string) error {
+	if len(name) == 0 || len(name) > maxReverseName || strings.IndexFunc(name, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '-' || r == '_')
+	}) >= 0 {
+		return fmt.Errorf("name %q must use 1–64 letters, digits, hyphens or underscores", name)
 	}
-	return false
+	if seen[name] {
+		return fmt.Errorf("duplicate name %q", name)
+	}
+	seen[name] = true
+	return nil
 }
 
 func splitAddress(address string, listener bool) (string, error) {
@@ -215,28 +246,14 @@ func splitAddress(address string, listener bool) (string, error) {
 	return host, nil
 }
 
-func validatePeer(peer string) error {
+func parsePeer(peer string) (string, error) {
 	u, err := url.Parse(peer)
-	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
-		return errors.New("peer must be a URL with a host and without credentials, query or fragment")
+	if err != nil || u.Scheme != "kcp" || u.Hostname() == "" || u.User != nil ||
+		u.Path != "" || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return "", errors.New("expected a single kcp://HOST:PORT endpoint")
 	}
-	switch u.Scheme {
-	case "kcp", "quic", "tls":
-		if u.Path != "" {
-			return fmt.Errorf("%s peer cannot include a path", u.Scheme)
-		}
-		_, err = splitAddress(u.Host, false)
-		return err
-	case "wss":
-		if u.Path != websocketPath {
-			return fmt.Errorf("wss peer must end in %s", websocketPath)
-		}
-		if u.Port() != "" {
-			_, err = splitAddress(u.Host, false)
-			return err
-		}
-		return nil
-	default:
-		return fmt.Errorf("unsupported peer scheme %q (use kcp, quic, tls or wss)", u.Scheme)
+	if _, err := splitAddress(u.Host, false); err != nil {
+		return "", err
 	}
+	return u.Host, nil
 }

@@ -1,6 +1,7 @@
 """Check YAML startup and byte-for-byte recovery across a carrier cut."""
 
-import contextlib
+import select
+import time
 import os
 from pathlib import Path
 import socket
@@ -22,68 +23,56 @@ class Echo(socketserver.BaseRequestHandler):
             chunks.append(data)
         self.request.sendall(b''.join(chunks))
 
-class CuttableCarrier:
-    def __init__(self, address):
-        self.address = address
-        self.listener = socket.create_server(('127.0.0.1', 0))
-        self.on_connect = threading.Event()
-        self.lock = threading.Lock()
-        self.active = None
-        self.connections = 0
-        threading.Thread(target=self.accept, daemon=True).start()
+class UDPLab:
+    def __init__(self, target):
+        self.target = target
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.listener.bind(("127.0.0.1", 0))
+        self.clients = {}
+        self.upstreams = {}
+        self.drops = 0
+        self.loss_until = 0
+        self.stop = threading.Event()
+        self.thread = threading.Thread(target=self.forward, daemon=True)
+        self.thread.start()
 
-    def accept(self):
-        while True:
-            try:
-                local, _ = self.listener.accept()
-            except OSError:
-                return
-            if self.listener.fileno() < 0:
-                local.close()
-                return
-            remote = socket.create_connection(self.address)
-            blackhole = threading.Event()
-            with self.lock:
-                self.blackhole = blackhole
-                self.active = (local, remote)
-                self.connections += 1
-                self.on_connect.set()
-            for a, b in ((local, remote), (remote, local)):
-                threading.Thread(target=self.copy, args=(a, b, blackhole), daemon=True).start()
+    @property
+    def address(self):
+        return self.listener.getsockname()
 
-    @staticmethod
-    def copy(src, dst, blackhole):
-        try:
-            while data := src.recv(65536):
-                if not blackhole.is_set():
-                    dst.sendall(data)
-        except OSError:
-            pass
-        finally:
-            try:
-                dst.shutdown(socket.SHUT_WR)
-            except OSError:
-                pass
+    def blackhole(self, seconds):
+        self.loss_until = time.monotonic() + seconds
 
     def close(self):
-        self.listener.close()
-        if self.active is not None:
-            self.cut()
+        self.stop.set()
+        self.thread.join(2)
+        for sock in [self.listener, *self.upstreams]:
+            sock.close()
 
-    def stall(self):
-        with self.lock:
-            self.on_connect.clear()
-            self.blackhole.set()
-
-    def cut(self):
-        with self.lock:
-            self.on_connect.clear()
-            active, self.active = self.active, None
-            for conn in active:
-                with contextlib.suppress(OSError):
-                    conn.shutdown(socket.SHUT_RDWR)
-                conn.close()
-
+    def forward(self):
+        while not self.stop.is_set():
+            readable, _, _ = select.select([self.listener, *self.upstreams], [], [], 0.02)
+            for sock in readable:
+                if sock == self.listener:
+                    data, peer = sock.recvfrom(65536)
+                    if peer not in self.clients:
+                        upstream = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                        upstream.connect(self.target)
+                        self.clients[peer] = upstream
+                        self.upstreams[upstream] = peer
+                    dest, addr = self.clients[peer], None
+                else:
+                    try:
+                        data = sock.recv(65536)
+                    except ConnectionRefusedError:
+                        continue
+                    dest, addr = self.listener, self.upstreams[sock]
+                if time.monotonic() < self.loss_until:
+                    self.drops += 1
+                elif addr is None:
+                    dest.send(data)
+                else:
+                    dest.sendto(data, addr)
 
 
 with tempfile.TemporaryDirectory() as work, socketserver.ThreadingTCPServer(("127.0.0.1", 0), Echo) as target:
@@ -123,20 +112,16 @@ kcp:
 
     try:
         server = launch("server", f"""server:
-  tls_listen: "127.0.0.1:0"
   kcp_listen: "127.0.0.1:0"
   allow_private:
     - "{destination}"
 """)
         host, port = listener(server).rsplit(":", 1)
-        udp = listener(server)
-        lane = CuttableCarrier((host, int(port)))
-        endpoint = f"127.0.0.1:{lane.listener.getsockname()[1]}"
+        lane = UDPLab((host, int(port)))
+        endpoint = f"127.0.0.1:{lane.address[1]}"
         client = launch("client", f"""client:
   socks_listen: "127.0.0.1:0"
-  peers:
-    - "tls://{endpoint}"
-    - "kcp://{udp}"
+  peer: "kcp://{endpoint}"
   forwards:
     - listen: "127.0.0.2:0"
       target: "{destination}"
@@ -144,7 +129,7 @@ kcp:
         listeners = dict(listener(client).split(":", 1) for _ in range(2))
         payload = os.urandom(3 * 1024 * 1024)
         for address in ("127.0.0.1", "127.0.0.2"):
-            with socket.create_connection((address, int(listeners[address])), timeout=15) as conn, conn.makefile("rb") as stream:
+            with socket.create_connection((address, int(listeners[address])), timeout=30) as conn, conn.makefile("rb") as stream:
                 if address == "127.0.0.1":
                     conn.sendall(bytes.fromhex("05 01 00"))
                     assert stream.read(2) == bytes.fromhex("05 00")
@@ -154,13 +139,12 @@ kcp:
                 assert stream.read(6) == b"ready!"
                 conn.sendall(payload[:123456])
                 if address == "127.0.0.1":
-                    assert lane.on_connect.wait(5)
-                    lane.listener.close()
-                    lane.cut()
+                    lane.blackhole(14)
                 conn.sendall(payload[123456:])
                 conn.shutdown(socket.SHUT_WR)
                 assert stream.read() == payload
-        print("PASS: YAML SOCKS session resumed over padded KCP with FEC; fixed TCP forwarding also passed")
+        assert lane.drops > 0 and len(lane.clients) >= 2
+        print("PASS: same SOCKS socket resumed after 14s of UDP loss; fixed TCP forwarding also passed")
     finally:
         if lane is not None:
             lane.close()
