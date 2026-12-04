@@ -1,0 +1,21 @@
+mode: client
+connection_limit: 32
+
+tls:
+  ca_file: ca.pem
+  cert_file: client.pem
+  key_file: client.key
+  server_name: relay.example.net
+
+kcp:
+  key_file: kcp.key
+  padding: true
+  repair_packets: 1
+
+client:
+  socks_listen: "127.0.0.1:1080"
+  peers:
+    - "kcp://relay.example.net:8444"
+  # forwards:
+  #   - listen: "127.0.0.1:1443"
+  #     target: "example.com:443"

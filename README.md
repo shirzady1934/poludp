@@ -1,0 +1,296 @@
+# poludp
+
+poludp is a resumable TCP proxy for two machines you administer. The client
+exposes SOCKS5 and optional fixed TCP forwards. The server opens separate
+connections to the destinations. By default in the examples, the connection
+between the two peers uses padded KCP over UDP, with mutual TLS 1.3 and one
+forward error correction (FEC) repair packet per ten KCP data packets.
+
+If the carrier drops briefly, poludp can reconnect and resume the existing
+application connection. Recovery requires the same server process and both
+application sockets to stay alive. The protocol is a custom UDP carrier.
+The endpoint and traffic patterns remain visible, and a sustained block on
+the configured endpoint stops delivery.
+
+## Install without Go
+
+The installer supports Linux x86-64 and ARM64. It downloads the prebuilt
+binary for your machine, verifies its checksum, and creates the YAML for you.
+It installs under `~/.local/share/poludp` and runs without sudo.
+Install `curl`, `tar`, and the usual GNU core utilities on both hosts.
+The server wizard also needs OpenSSL 3.
+
+### 1. Set up the server
+
+Choose a DNS name that points to your server, then run these commands on it:
+
+```sh
+curl -fsSLo install-poludp.sh https://github.com/shirzady1934/poludp/releases/download/v0.1.0/install.sh
+bash install-poludp.sh server
+```
+
+Enter the name and a UDP port, or accept `8444`. When setup finishes, choose
+whether to run in the current terminal or start a systemd user service.
+Allow the chosen **UDP** port in the server and cloud firewalls. Restrict its
+source to your client's public address where possible.
+
+### 2. Copy the client bundle and run the client wizard
+
+Transfer only the `client-bundle` directory to the client by a secure method.
+For example, run this on the client after replacing the example SSH address:
+
+```sh
+scp -r user@relay.example.net:.local/share/poludp/client-bundle .
+curl -fsSLo install-poludp.sh https://github.com/shirzady1934/poludp/releases/download/v0.1.0/install.sh
+bash install-poludp.sh client
+```
+
+Enter `./client-bundle` when asked. Treat that bundle as a secret. The server
+wizard also creates an `authority` directory with a CA private key. Store it
+offline and keep it separate from the client bundle.
+
+### 3. Use your proxy
+
+With both peers running, configure your application for SOCKS5 at
+`127.0.0.1:1080`, with remote DNS enabled, or try:
+
+```sh
+curl --proxy socks5h://127.0.0.1:1080 https://example.com/
+```
+
+To start manually or check the user service:
+
+```sh
+~/.local/share/poludp/poludp -config ~/.local/share/poludp/poludp.yaml
+systemctl --user status poludp.service
+journalctl --user -u poludp.service -n 50
+```
+
+For startup before login, a system administrator may need to enable lingering
+for the service account. Run `bash install-poludp.sh --help` for install-only
+mode, custom directories, and installation with release files downloaded
+elsewhere. The installer preserves an existing installation or service.
+
+## Developer setup
+
+### Build from source
+
+Install Go 1.27 or later. OpenSSL 3 is needed only for credential generation.
+
+```sh
+git clone https://github.com/shirzady1934/poludp.git
+cd poludp
+go build -o poludp .
+```
+
+For a portable Linux binary on your current architecture, run
+`CGO_ENABLED=0 go build -o poludp .`. To cross-compile from another operating
+system, set `GOOS=linux` and set `GOARCH` to match the server, for example
+`amd64` or `arm64`.
+
+## Set up the two peers
+
+### 1. Choose an endpoint and generate credentials
+
+Choose a DNS name for the server, for example `relay.example.net`, and point
+it at your server. You can also dial a numeric address. In that case still
+choose a DNS-form certificate name, and use that name as `tls.server_name`
+on the client. The name is checked independently of the address used to dial.
+
+On a trusted machine, run:
+
+```sh
+./scripts/generate-credentials.sh relay.example.net
+cp examples/server.yaml credentials/server/poludp.yaml
+cp examples/client.yaml credentials/client/poludp.yaml
+```
+
+Replace `relay.example.net` in the command and in both `client.peers` and
+`tls.server_name` in the client YAML. The script creates an offline CA,
+a separate certificate and key for each role, and a shared 32-byte KCP key.
+The peer certificates expire after one year. The directory must be new.
+
+Copy the binary and only the contents of `credentials/server/` to the server.
+Copy the binary and only the contents of `credentials/client/` to the client.
+Use a trusted transfer method. Keep `credentials/authority/` offline and
+keep the private keys and KCP key readable only by the account running poludp.
+The examples resolve relative credential paths from the YAML file's directory.
+
+### 2. Open the carrier port
+
+Allow **UDP 8444** on the server's firewall and any cloud security group.
+Restrict the source to the client's public IP when possible. The example
+server binds to `0.0.0.0:8444`. To use another UDP port, change both the server
+listener and the peer URL, and update the firewall rule.
+
+The client binds its proxy to loopback. Local users who can connect to that port
+can use the proxy. The SOCKS listener supports TCP CONNECT.
+
+### 3. Check and start both sides
+
+Run these commands in the directory containing the binary and YAML file on
+each host, starting with the server:
+
+```sh
+./poludp -config poludp.yaml -check
+./poludp -config poludp.yaml
+```
+
+On the client, try:
+
+```sh
+curl --proxy socks5h://127.0.0.1:1080 https://example.com/
+```
+
+Use SOCKS5 with remote DNS in applications that support it. With curl,
+`socks5h://` tells the server to resolve the requested hostname.
+
+## Fixed TCP forwards
+
+Add entries under `client.forwards` to bind a local TCP port to a single
+destination. You may use fixed forwards with or without a SOCKS listener.
+
+```yaml
+client:
+  socks_listen: "127.0.0.1:1080"
+  peers:
+    - "kcp://relay.example.net:8444"
+  forwards:
+    - listen: "127.0.0.1:1443"
+      target: "example.com:443"
+```
+
+Destinations must use globally routable addresses by default. To permit a
+specific private destination, add its exact host and port under
+`server.allow_private`, for example `"127.0.0.1:8080"`. Only permit targets
+you intend to expose to authenticated clients.
+
+## Configuration reference
+
+| YAML setting | Meaning |
+| --- | --- |
+| `mode` | `server` or `client` |
+| `connection_limit` | Maximum simultaneous connections and retained server sessions, default 32 |
+| `tls.ca_file`, `tls.cert_file`, `tls.key_file` | Private CA certificate, peer certificate, and peer private key |
+| `tls.server_name` | Expected server certificate SAN on the client |
+| `kcp.key_file` | Shared raw 32-byte KCP key |
+| `kcp.padding` | Authenticated variable-length UDP padding. Match on both peers. Defaults to false |
+| `kcp.repair_packets` | 0–3 repair packets per ten data packets. Match on both peers. Defaults to 0 |
+| `server.kcp_listen`, `server.quic_listen` | UDP bind addresses for KCP and QUIC |
+| `server.tls_listen`, `server.https_listen` | TCP bind addresses for direct TLS and HTTPS WebSocket |
+| `server.allow_private` | Exact destination host and port exceptions |
+| `client.peers` | Ordered carrier URLs. Use one entry to keep the route fixed |
+| `client.socks_listen` | Local SOCKS5 bind address. Defaults to `127.0.0.1:1080` when no forwards are configured |
+| `client.forwards` | List of loopback `listen` addresses and fixed TCP `target` addresses |
+| `websocket.token_file` | Matching bearer token file on both peers for WSS |
+| `websocket.domain`, `websocket.certificate_cache` | Public hostname and persistent ACME cache on the HTTPS server |
+| `websocket.omit_sni` | Optional client setting for a dedicated WSS endpoint. The URL hostname and certificate chain are still verified |
+
+poludp rejects unknown YAML keys. Run `-check` after editing YAML or renewing
+credentials. It checks files and settings without opening listeners.
+
+### Optional carriers
+
+The example uses a single KCP route. Other supported URLs are
+`quic://relay.example.net:8445`, `tls://relay.example.net:8446`, and
+`wss://relay.example.net/connect`. Enable the corresponding server listener
+and open the correct UDP or TCP port. Use distinct UDP ports for KCP and QUIC.
+With more than one peer URL, the client tries them in order. Resuming a session
+through another carrier requires it to reach the original server process.
+
+For WSS, set `server.https_listen`, `websocket.domain` and
+`websocket.certificate_cache` on the server. Make public TCP 443 reach that
+listener so ACME TLS-ALPN validation can obtain and renew the public
+certificate. Use `openssl rand -hex 32 > web.token` to generate a matching
+token file for both peers. Keep the inner private-CA credentials configured.
+A normal HTTPS page is served at `/`. The `/connect` endpoint requires the
+token and then verifies mutual TLS inside the WebSocket.
+
+## Run at boot on Linux
+
+On each host, install the binary at `/usr/local/bin/poludp` and place that
+host's YAML and credentials in `/etc/poludp/`. Use a dedicated service account
+named `poludp` with read access to those files. If using WSS, give that account
+write access to the configured certificate cache directory.
+
+For example, on a fresh Linux host, run the following from the build directory.
+Set `ROLE` to `server` or `client` for that host, using its credential bundle.
+
+```sh
+ROLE=server
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin poludp
+sudo install -m 0755 ./poludp /usr/local/bin/poludp
+sudo install -d -o poludp -g poludp -m 0750 /etc/poludp
+sudo install -o poludp -g poludp -m 0600 credentials/"$ROLE"/poludp.yaml /etc/poludp/
+sudo install -o poludp -g poludp -m 0600 credentials/"$ROLE"/ca.pem /etc/poludp/
+sudo install -o poludp -g poludp -m 0600 credentials/"$ROLE"/"$ROLE".pem /etc/poludp/
+sudo install -o poludp -g poludp -m 0600 credentials/"$ROLE"/"$ROLE".key /etc/poludp/
+sudo install -o poludp -g poludp -m 0600 credentials/"$ROLE"/kcp.key /etc/poludp/
+sudo -u poludp /usr/local/bin/poludp -config /etc/poludp/poludp.yaml -check
+```
+
+Create `/etc/systemd/system/poludp.service` on each host:
+
+```ini
+[Unit]
+Description=poludp tunnel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=poludp
+ExecStart=/usr/local/bin/poludp -config /etc/poludp/poludp.yaml
+Restart=on-failure
+RestartSec=2
+NoNewPrivileges=true
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now poludp
+sudo systemctl status poludp
+sudo journalctl -u poludp -n 50
+```
+
+The example carrier uses an unprivileged port. If you need a public privileged
+port, forward it to the unprivileged listener using your host or load balancer.
+
+## Troubleshooting
+
+- If the service fails before listening, run `-check` and check its logs for an inaccessible file, YAML error, or incompatible KCP settings.
+- If the SOCKS port accepts connections but requests time out, verify that the server is listening on the configured protocol and port. Check both the host firewall and cloud rules.
+- If TLS fails, verify the client trusts the correct CA, the certificate SAN matches `tls.server_name`, the peer roles were generated correctly, and the certificates have not expired.
+- If KCP never establishes a session, confirm the two copies of the shared key match and both peers use the same padding and FEC settings.
+- Session recovery buffers up to 2 MiB of unacknowledged application bytes per direction and retains disconnected sessions for roughly 90 seconds. A server restart or closed application socket ends the session.
+
+## Tests
+
+```sh
+go test ./...
+go vet ./...
+go build -o poludp .
+python3 tests/check_resume.py ./poludp
+```
+
+The integration test requires Python 3 and OpenSSL. It opens temporary
+loopback sockets, interrupts the carrier and verifies that the application
+receives the original bytes.
+
+### Build release archives
+
+```sh
+./scripts/build-release.sh v0.1.0 ./release-v0.1.0
+```
+
+The script generates Linux amd64 and arm64 archives, the setup installer,
+`SHA256SUMS`, and a source archive containing the build dependencies and their
+license notices. From the extracted source archive, use
+`go build -buildvcs=false -mod=vendor -o poludp .` to build without fetching dependencies.
+
+## License
+
+GNU General Public License, version 3 only. See [LICENSE](LICENSE). Bundled dependencies retain their own license notices.
