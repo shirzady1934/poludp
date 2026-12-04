@@ -25,7 +25,7 @@ The server wizard also needs OpenSSL 3.
 Choose a DNS name that points to your server, then run these commands on it:
 
 ```sh
-curl -fsSLo install-poludp.sh https://github.com/shirzady1934/poludp/releases/download/v0.1.0/install.sh
+curl -fsSLo install-poludp.sh https://github.com/shirzady1934/poludp/releases/download/v0.1.1/install.sh
 bash install-poludp.sh server
 ```
 
@@ -36,16 +36,15 @@ source to your client's public address where possible.
 
 ### 2. Copy the client bundle and run the client wizard
 
-Transfer only the `client-bundle` directory to the client by a secure method.
-For example, run this on the client after replacing the example SSH address:
+Transfer only the `client-bundle` directory to the client by a secure method
+you already use. On the client, run:
 
 ```sh
-scp -r user@relay.example.net:.local/share/poludp/client-bundle .
-curl -fsSLo install-poludp.sh https://github.com/shirzady1934/poludp/releases/download/v0.1.0/install.sh
+curl -fsSLo install-poludp.sh https://github.com/shirzady1934/poludp/releases/download/v0.1.1/install.sh
 bash install-poludp.sh client
 ```
 
-Enter `./client-bundle` when asked. Treat that bundle as a secret. The server
+Enter the local path to the copied directory when asked. Treat that bundle as a secret. The server
 wizard also creates an `authority` directory with a CA private key. Store it
 offline and keep it separate from the client bundle.
 
@@ -283,7 +282,7 @@ receives the original bytes.
 ### Build release archives
 
 ```sh
-./scripts/build-release.sh v0.1.0 ./release-v0.1.0
+./scripts/build-release.sh v0.1.1 ./release-v0.1.1
 ```
 
 The script generates Linux amd64 and arm64 archives, the setup installer,

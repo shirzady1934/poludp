@@ -34,7 +34,8 @@ for arch in amd64 arm64; do
     tar -C "$bundle" -czf "$work/assets/poludp-$version-linux-$arch.tar.gz" .
 done
 tar -C "$work" -czf "$work/assets/poludp-$version-source.tar.gz" "poludp-$version"
-install -m 0755 scripts/install.sh "$work/assets/install.sh"
+sed "s/^version=v[0-9][0-9.]*$/version=$version/" scripts/install.sh > "$work/assets/install.sh"
+chmod 0755 "$work/assets/install.sh"
 (
     cd -- "$work/assets"
     sha256sum -- ./*.tar.gz ./install.sh | sed 's@  \./@  @' > SHA256SUMS

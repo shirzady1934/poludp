@@ -3,7 +3,7 @@
 set -euo pipefail
 
 repository=https://github.com/shirzady1934/poludp
-version=v0.1.0
+version=v0.1.1
 default_prefix="$HOME/.local/share/poludp"
 prefix=$default_prefix
 assets=
@@ -52,7 +52,7 @@ case $(uname -m) in
     aarch64|arm64) arch=arm64 ;;
     *) die 'Supported architectures: x86-64 and ARM64' ;;
 esac
-[[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'Use a release tag such as v0.1.0'
+[[ $version =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die 'Use a release tag such as v0.1.1'
 for tool in tar sha256sum realpath install awk sed; do
     command -v "$tool" >/dev/null || die "Install $tool and run this again"
 done
