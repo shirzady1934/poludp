@@ -24,9 +24,9 @@ Without a role, opens an interactive server/client menu.
   --prefix DIR       Installation directory (default: ~/.local/share/poludp)
   --assets-dir DIR   Use previously downloaded release files
   --version TAG      Download a specific release
-  --reverse         Server wizard also configures a reverse forward
-  --install-only    Finish after setup without starting a service
-  -h, --help        Show this help
+  --reverse          Server wizard also configures a reverse forward
+  --install-only     Finish after setup without starting a service
+  -h, --help         Show this help
 HELP
 }
 
@@ -118,7 +118,7 @@ if [[ $role == server ]]; then
 else
     ask 'Path to the client-bundle directory from the server: '
     bundle=$answer
-    [[ -d $bundle ]] || die 'Copy the server’s client-bundle directory to this machine first'
+    [[ -d $bundle ]] || die 'Copy the client-bundle directory from the server to this machine first'
     bundle=$(realpath -- "$bundle")
     for item in poludp.yaml ca.pem client.pem client.key kcp.key; do
         [[ -f $bundle/$item ]] || die "Missing $item in the client bundle"

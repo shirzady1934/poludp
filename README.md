@@ -12,8 +12,8 @@ It supports three ways to use that same connection:
 Mutual TLS authenticates both peers. Packet padding and forward error
 correction (FEC) are included. An application connection can resume after
 a brief interruption if both application sockets stay open and the server
-process is still running. A sustained block on the one configured UDP
-endpoint stops delivery.
+process is still running. If the network blocks all UDP to the server, the
+tunnel stops until that ends; there is no other transport to fall back to.
 
 ## Install without Go
 
@@ -166,16 +166,18 @@ the listening port with a firewall and use application authentication
 where appropriate.
 
 If several distinct clients share a CA, set `client_cert_sha256` on the
-server entry to pin that forward to one client certificate. Use the
-64 hexadecimal characters of its SHA-256 fingerprint, without colons:
+server entry to pin that forward to one client certificate. Use its SHA-256
+fingerprint, with or without colons:
 
 ```sh
 openssl x509 -in client.pem -noout -fingerprint -sha256
 ```
 
-Each configured reverse name can hold one idle registration while it waits
-for a connection. Leave spare capacity in `connection_limit` for these
-registrations as well as active streams. A client with reverse forwards and
+The client keeps one to four idle registrations per reverse name, fewer when
+`connection_limit` is small, so that several callers can connect at once. Each takes
+a slot on the server. Leave spare capacity in `connection_limit` for these
+registrations as well as active streams. A caller that finds no waiting client
+within fifteen seconds is disconnected. A client with reverse forwards and
 no local SOCKS or forward settings runs in reverse-only mode.
 
 ## Configuration reference
@@ -183,22 +185,76 @@ no local SOCKS or forward settings runs in reverse-only mode.
 | YAML setting | Meaning |
 | --- | --- |
 | `mode` | `server` or `client` |
-| `connection_limit` | Maximum simultaneous connections and retained server sessions, default 32 |
+| `connection_limit` | Maximum simultaneous connections, including interrupted sessions and idle reverse registrations. Default 128. Browsers open many connections, so low values make pages fail |
 | `tls.ca_file`, `tls.cert_file`, `tls.key_file` | Private CA certificate, peer certificate, and peer private key |
 | `tls.server_name` | Expected server certificate SAN on the client |
 | `kcp.key_file` | Shared raw 32-byte KCP key |
-| `kcp.padding` | Authenticated variable-length UDP padding. Always enabled; omit the field or set it to true |
+| `kcp.padding` | Authenticated variable-length UDP padding. Always enabled; the field is only accepted for old configurations |
 | `kcp.repair_packets` | 0–3 repair packets per ten data packets. Match on both peers. Defaults to 1 |
-| `server.kcp_listen` | UDP bind address for the KCP server |
+| `server.kcp_listen` | UDP bind address for the KCP server, as `HOST:PORT` or `HOST:FIRST-LAST`. On a server with several public IPs, name the one that clients use |
 | `server.allow_private` | Exact destination host and port exceptions |
-| `client.peer` | Single KCP endpoint URL, for example `kcp://relay.example.net:8444` |
+| `client.peer` | Single KCP endpoint URL, for example `kcp://relay.example.net:8444` or `kcp://relay.example.net:8444-8453` |
 | `client.socks_listen` | Local SOCKS5 bind address. Defaults to `127.0.0.1:1080` when no forward or reverse ports are configured |
 | `client.forwards` | List of loopback `listen` addresses and fixed TCP `target` addresses |
 | `server.reverse_forwards` | Named server TCP listeners. Optional `allow_public` and `client_cert_sha256` |
 | `client.reverse_forwards` | Matching names and fixed TCP targets on the client side |
 
 poludp rejects unknown YAML keys. Run `-check` after editing YAML or renewing
-credentials. It checks files and settings without opening listeners.
+credentials. It checks files, settings and the dates of this peer's certificate
+without opening listeners.
+
+## Unreliable and filtered networks
+
+Every UDP datagram is encrypted, varies in size, and carries no fixed bytes. The
+server ignores datagrams without the shared key, and captured ones that are sent
+again, except for datagrams of the last hour after a restart. An observer still sees
+both IP addresses, the ports, the timing and the amount of traffic, so no setting
+makes the tunnel undetectable.
+
+- **Blocked flows.** The client notices a silent connection after about eight
+  seconds and resumes from a new source port, on another server port if there is
+  a range.
+- **Blocked ports.** Give both peers the same range of up to 64 ports, and open it
+  in the firewalls. The client moves to another port when one stops answering:
+
+  ```yaml
+  # On the server
+  server:
+    kcp_listen: "0.0.0.0:8444-8453"
+  ```
+
+  ```yaml
+  # On the client
+  client:
+    peer: "kcp://relay.example.net:8444-8453"
+  ```
+
+- **Unreliable DNS.** Use an IP address in `client.peer`. With a domain, the client
+  keeps trying the last address that worked when DNS fails or gives a new answer.
+- **Clocks.** Keep both clocks within an hour of each other. The server ignores
+  connections outside that window, and logs when it does.
+
+### Upgrading from v0.2.x
+
+The installer does not replace an existing installation. On each host, download the
+new archive and `SHA256SUMS` from the release page, then run:
+
+```sh
+sha256sum --ignore-missing -c SHA256SUMS &&
+tar -xzf poludp-*-linux-*.tar.gz ./poludp &&
+install -m 0700 poludp ~/.local/share/poludp/poludp.new &&
+mv ~/.local/share/poludp/poludp.new ~/.local/share/poludp/poludp &&
+systemctl --user restart poludp.service
+```
+
+Peers can be upgraded one at a time. Port ranges need the new version on both.
+Until both run it, an application that stops reading for more than about 90 seconds
+can still lose its connection, and an aborted connection can hold its slot for as
+long.
+
+Datagrams captured from v0.2.1 clients can be repeated hours later and get an answer.
+To end that, replace `kcp.key` with the same new file on all peers once every client
+is upgraded: `openssl rand -out kcp.key 32`.
 
 ### Upgrading from v0.1.x
 
@@ -211,10 +267,10 @@ KCP credentials remain usable. Match the FEC setting on both peers.
 ## Troubleshooting
 
 - If the service fails before listening, run `-check` and check its logs for an inaccessible file, YAML error, or incompatible KCP settings.
-- If the SOCKS port accepts connections but requests time out, verify that the server is listening on the configured protocol and port. Check both the host firewall and cloud rules.
+- If the SOCKS port accepts connections but requests time out, verify that the server is listening on the configured UDP port. Check both the host firewall and cloud rules.
 - If TLS fails, verify the client trusts the correct CA, the certificate SAN matches `tls.server_name`, the peer roles were generated correctly, and the certificates have not expired.
-- If KCP never establishes a session, confirm the two copies of the shared key match and both peers use the same padding and FEC settings.
-- Session recovery buffers up to 2 MiB of unacknowledged application bytes per direction and retains disconnected sessions for roughly 90 seconds. A server restart or closed application socket ends the session.
+- If KCP never establishes a session, confirm the two copies of the shared key match and both peers use the same FEC setting.
+- Session recovery buffers up to 2 MiB of unacknowledged application bytes per direction and retains disconnected sessions for roughly 90 seconds. A server restart or closed application socket ends the session. An application whose session is lost sees a connection reset, not a normal end of stream.
 
 ## Developer setup
 
@@ -256,6 +312,8 @@ The peer certificates expire after one year. The directory must be new.
 
 Copy the binary and only the contents of `credentials/server/` to the server.
 Copy the binary and only the contents of `credentials/client/` to the client.
+The system-wide service steps below expect the `credentials/server` or
+`credentials/client` directory itself.
 Use a trusted transfer method. Keep `credentials/authority/` offline and
 keep the private keys and KCP key readable only by the account running poludp.
 The examples resolve relative credential paths from the YAML file's directory.
@@ -344,13 +402,14 @@ port, forward it to the unprivileged listener using your host or load balancer.
 ### Tests
 
 ```sh
-go test ./...
+go test -race ./...
 go vet ./...
 go build -o poludp .
 python3 tests/check_resume.py ./poludp
 python3 tests/check_reverse.py ./poludp
 ```
 
+`go test -short ./...` skips the tests that wait for timeouts.
 The integration test requires Python 3 and OpenSSL. It opens temporary
 loopback sockets, temporarily drops UDP traffic and checks that the original application
 socket still transfers the correct bytes. The reverse test starts a

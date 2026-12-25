@@ -1,5 +1,5 @@
 mode: server
-connection_limit: 32
+connection_limit: 128
 
 tls:
   ca_file: ca.pem
@@ -8,8 +8,7 @@ tls:
 
 kcp:
   key_file: kcp.key
-  padding: true
   repair_packets: 1
 
 server:
-  kcp_listen: "0.0.0.0:8444"
+  kcp_listen: "0.0.0.0:8444"  # or a port range, such as :8444-8453

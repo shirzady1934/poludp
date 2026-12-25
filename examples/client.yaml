@@ -1,5 +1,5 @@
 mode: client
-connection_limit: 32
+connection_limit: 128
 
 tls:
   ca_file: ca.pem
@@ -9,12 +9,11 @@ tls:
 
 kcp:
   key_file: kcp.key
-  padding: true
   repair_packets: 1
 
 client:
   socks_listen: "127.0.0.1:1080"
-  peer: "kcp://relay.example.net:8444"
+  peer: "kcp://relay.example.net:8444"  # or a port range, such as :8444-8453
   # forwards:
   #   - listen: "127.0.0.1:1443"
   #     target: "example.com:443"

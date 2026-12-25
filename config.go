@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -83,7 +82,7 @@ func loadConfig(path string) (options, error) {
 	}
 	defer file.Close()
 
-	c := config{Limit: 32}
+	c := config{Limit: 128}
 	c.KCP.RepairPackets = 1
 	decoder := yaml.NewDecoder(file, yaml.Strict())
 	if err := decoder.Decode(&c); err != nil {
@@ -125,19 +124,20 @@ func (c config) options(base string) (options, error) {
 	switch o.mode {
 	case "server":
 		if c.Server == nil || c.Client != nil {
-			return o, errors.New("mode server requires a server section")
+			return o, errors.New("mode server requires a server section and no client section")
 		}
 		o.kcpListen = c.Server.KCPListen
-		if _, err := splitAddress(o.kcpListen, true); err != nil {
+		if _, _, _, err := splitPorts(o.kcpListen); err != nil {
 			return o, fmt.Errorf("server.kcp_listen: %w", err)
 		}
 		for _, target := range c.Server.AllowPrivate {
-			if _, err := encode(target); err != nil {
+			normal, err := normalize(target)
+			if err != nil {
 				return o, fmt.Errorf("server.allow_private %q: %w", target, err)
 			}
+			o.allowed = append(o.allowed, normal)
 		}
-		o.allowed = c.Server.AllowPrivate
-		seen := map[string]bool{}
+		seen, listeners := map[string]bool{}, map[string]bool{}
 		for _, forward := range c.Server.ReverseForwards {
 			if err := validateReverseName(seen, forward.Name); err != nil {
 				return o, fmt.Errorf("server.reverse_forwards: %w", err)
@@ -147,18 +147,22 @@ func (c config) options(base string) (options, error) {
 			if err != nil || ip == nil || (!ip.IsLoopback() && !forward.AllowPublic) {
 				return o, fmt.Errorf("reverse listener %q requires an explicit IP and port; non-loopback binds require allow_public: true", forward.Listen)
 			}
+			if listeners[forward.Listen] {
+				return o, fmt.Errorf("duplicate reverse listener %q", forward.Listen)
+			}
+			listeners[forward.Listen] = true
 			if forward.Fingerprint != "" {
-				digest, err := hex.DecodeString(forward.Fingerprint)
+				digest, err := hex.DecodeString(strings.ReplaceAll(forward.Fingerprint, ":", ""))
 				if err != nil || len(digest) != 32 {
 					return o, fmt.Errorf("reverse forward %q client_cert_sha256 must be 64 hexadecimal characters", forward.Name)
 				}
-				forward.Fingerprint = strings.ToLower(forward.Fingerprint)
+				forward.Fingerprint = hex.EncodeToString(digest)
 			}
 			o.reverseBinds = append(o.reverseBinds, forward)
 		}
 	case "client":
 		if c.Client == nil || c.Server != nil {
-			return o, errors.New("mode client requires a client section")
+			return o, errors.New("mode client requires a client section and no server section")
 		}
 		peer := c.Client.Peer
 		if len(c.Client.Peers) > 0 {
@@ -246,14 +250,48 @@ func splitAddress(address string, listener bool) (string, error) {
 	return host, nil
 }
 
-func parsePeer(peer string) (string, error) {
-	u, err := url.Parse(peer)
-	if err != nil || u.Scheme != "kcp" || u.Hostname() == "" || u.User != nil ||
-		u.Path != "" || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
-		return "", errors.New("expected a single kcp://HOST:PORT endpoint")
+// maxPorts bounds the sockets that one server opens.
+const maxPorts = 64
+
+// splitPorts splits HOST:PORT or HOST:FIRST-LAST.
+func splitPorts(address string) (host string, first, last int, err error) {
+	host, ports, err := net.SplitHostPort(address)
+	if err != nil {
+		return "", 0, 0, err
 	}
-	if _, err := splitAddress(u.Host, false); err != nil {
+	firstText, lastText, isRange := strings.Cut(ports, "-")
+	if !isRange {
+		lastText = firstText
+	}
+	low, lowErr := strconv.ParseUint(firstText, 10, 16)
+	high, highErr := strconv.ParseUint(lastText, 10, 16)
+	if lowErr != nil || highErr != nil || high < low || isRange && low == 0 || high-low >= maxPorts {
+		return "", 0, 0, fmt.Errorf("invalid address %q: expected HOST:PORT or HOST:FIRST-LAST with at most %d ports", address, maxPorts)
+	}
+	return host, int(low), int(high), nil
+}
+
+func joinPorts(host string, first, last int) string {
+	ports := strconv.Itoa(first)
+	if last != first {
+		ports += "-" + strconv.Itoa(last)
+	}
+	return net.JoinHostPort(host, ports)
+}
+
+// parsePeer returns the address in a kcp:// URL. A URL cannot hold a port range, so
+// this does not use net/url.
+func parsePeer(peer string) (string, error) {
+	address, ok := strings.CutPrefix(peer, "kcp://")
+	if !ok || strings.ContainsAny(address, "/?#@ ") {
+		return "", errors.New("expected a single kcp://HOST:PORT or kcp://HOST:FIRST-LAST endpoint")
+	}
+	host, first, _, err := splitPorts(address)
+	if err != nil {
 		return "", err
 	}
-	return u.Host, nil
+	if host == "" || first == 0 {
+		return "", fmt.Errorf("invalid address %q", address)
+	}
+	return address, nil
 }

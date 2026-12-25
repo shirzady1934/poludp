@@ -48,4 +48,4 @@ done
 
 openssl rand -out "$out/server/kcp.key" 32
 cp -- "$out/server/kcp.key" "$out/client/kcp.key"
-printf 'Credentials written to %s. Keep authority/ offline and copy only each peer’s own directory.\n' "$out"
+printf 'Credentials written to %s. Keep authority/ offline and copy only the directory of each peer.\n' "$out"
